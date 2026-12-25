@@ -1,0 +1,45 @@
+name: Terraform validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: dev
+            working-directory: envirnoment/dev
+          - environment: qa
+            working-directory: envirnoment/qa
+          - environment: prod
+            working-directory: envirnoment/prod
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.6
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+
+      - name: Initialize
+        working-directory: ${{ matrix.working-directory }}
+        run: terraform init -backend=false -input=false -lockfile=readonly
+
+      - name: Validate
+        working-directory: ${{ matrix.working-directory }}
+        run: terraform validate -no-color

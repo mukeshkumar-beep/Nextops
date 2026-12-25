@@ -1,0 +1,138 @@
+parameters:
+  - name: environment
+    type: string
+  - name: agentPool
+    type: string
+  - name: azureServiceConnection
+    type: string
+  - name: toolsPath
+    type: string
+  - name: workingDirectory
+    type: string
+  - name: adoEnvironmentName
+    type: string
+  - name: runInfracost
+    type: boolean
+  - name: infracostCurrency
+    type: string
+  - name: softFailInfracost
+    type: boolean
+
+stages:
+  - stage: Infracost
+    displayName: Infracost estimate
+    dependsOn:
+      - InitFmtValidate
+      - SecurityScan
+    condition: and(in(dependencies.InitFmtValidate.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'), in(dependencies.SecurityScan.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'), ${{ eq(parameters.runInfracost, true) }})
+    jobs:
+      - job: infracost
+        displayName: Estimate ${{ parameters.environment }} cost
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: AzureCLI@2
+            displayName: Estimate infrastructure cost
+            continueOnError: ${{ eq(parameters.softFailInfracost, true) }}
+            inputs:
+              azureSubscription: ${{ parameters.azureServiceConnection }}
+              scriptType: pscore
+              scriptLocation: inlineScript
+              workingDirectory: '$(Build.SourcesDirectory)\${{ parameters.workingDirectory }}'
+              addSpnToEnvironment: true
+              failOnStandardError: false
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                $terraform = Join-Path '${{ parameters.toolsPath }}' 'terraform.exe'
+                $infracost = Join-Path '${{ parameters.toolsPath }}' 'infracost.exe'
+                foreach ($exe in @($terraform, $infracost)) {
+                  if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Executable not found: $exe" }
+                }
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $subscriptionId = (& az account show --query id --output tsv)
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subscriptionId)) {
+                  throw 'Unable to read the Azure subscription from the service connection.'
+                }
+                $env:ARM_SUBSCRIPTION_ID = $subscriptionId.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($env:idToken)) {
+                  $env:ARM_USE_OIDC = 'true'
+                  $env:ARM_OIDC_TOKEN = $env:idToken
+                } elseif (-not [string]::IsNullOrWhiteSpace($env:servicePrincipalKey)) {
+                  $env:ARM_USE_OIDC = 'false'
+                  $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
+                } else {
+                  throw 'The service connection must provide a client secret or a workload identity token.'
+                }
+
+                $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'infracost-reports'
+                New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+                $skippedFile = Join-Path $reportDir 'SKIPPED.txt'
+                $token = $env:INFRACOST_CLI_AUTHENTICATION_TOKEN
+                $softFail = '${{ parameters.softFailInfracost }}' -eq 'True'
+                if ([string]::IsNullOrWhiteSpace($token) -or $token.StartsWith('$(')) {
+                  if ($softFail) {
+                    Write-Warning 'Infracost token is missing; skipping the estimate because softFailInfracost is enabled.'
+                    Set-Content -LiteralPath $skippedFile -Value 'Skipped: configure INFRACOST_API_KEY in the terraform-secrets variable group.' -Encoding utf8
+                    exit 0
+                  }
+                  throw 'Infracost token is missing. Configure INFRACOST_API_KEY in the terraform-secrets variable group.'
+                }
+
+                $targetDir = (Get-Location).Path
+                $tfvars = Join-Path $targetDir 'terraform.tfvars'
+                if (-not (Test-Path -LiteralPath $tfvars -PathType Leaf)) {
+                  throw "Environment variables file not found: $tfvars"
+                }
+                if ('${{ parameters.environment }}' -eq 'dev' -and ([string]::IsNullOrWhiteSpace($env:TF_VAR_admin_password) -or $env:TF_VAR_admin_password.StartsWith('$('))) {
+                  throw 'Dev cost estimation requires the secret TF_VAR_admin_password in the terraform-secrets variable group.'
+                }
+
+                $tempRoot = $env:AGENT_TEMPDIRECTORY
+                $environmentName = '${{ parameters.environment }}'
+                $planBin = Join-Path $tempRoot "infracost-$environmentName.tfplan"
+                $planJson = Join-Path $tempRoot "infracost-$environmentName.json"
+                $outJson = Join-Path $reportDir 'infracost-report.json'
+                try {
+                  & $terraform init -reconfigure -input=false
+                  if ($LASTEXITCODE -ne 0) { throw "Terraform init failed with exit code $LASTEXITCODE." }
+                  $backendMetadata = Join-Path $targetDir '.terraform\terraform.tfstate'
+                  if (-not (Test-Path -LiteralPath $backendMetadata -PathType Leaf)) {
+                    throw 'Remote AzureRM state is required for plan-based estimates. Configure the azurerm backend before enabling this stage.'
+                  }
+                  $backend = Get-Content -LiteralPath $backendMetadata -Raw | ConvertFrom-Json
+                  if ($backend.backend.type -ne 'azurerm') {
+                    throw 'The initialized Terraform backend is not AzureRM; plan-based estimates require shared remote state.'
+                  }
+                  & $terraform plan -input=false -var-file=terraform.tfvars "-out=$planBin"
+                  if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed with exit code $LASTEXITCODE." }
+                  $showCommand = 'terraform.exe show -json "{0}" > "{1}"' -f $planBin, $planJson
+                  & $env:ComSpec /d /s /c $showCommand
+                  if ($LASTEXITCODE -ne 0) { throw "Terraform show failed with exit code $LASTEXITCODE." }
+                  & $infracost scan $planJson --currency $env:INFRACOST_CURRENCY --no-color
+                  if ($LASTEXITCODE -ne 0) { throw "Infracost scan failed with exit code $LASTEXITCODE." }
+                  & $infracost inspect --group-by resource --no-color
+                  if ($LASTEXITCODE -ne 0) { throw "Infracost inspect failed with exit code $LASTEXITCODE." }
+                  & $infracost scan $planJson --currency $env:INFRACOST_CURRENCY --json | Out-File -FilePath $outJson -Encoding utf8NoBOM
+                  if ($LASTEXITCODE -ne 0) { throw "Infracost JSON scan failed with exit code $LASTEXITCODE." }
+                } finally {
+                  Remove-Item -LiteralPath $planBin, $planJson -Force -ErrorAction SilentlyContinue
+                }
+            env:
+              TF_VAR_admin_password: $(TF_VAR_admin_password)
+              INFRACOST_CLI_AUTHENTICATION_TOKEN: $(INFRACOST_API_KEY)
+              INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+              INFRACOST_CURRENCY: ${{ parameters.infracostCurrency }}
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Infracost report
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)\infracost-reports'
+              artifactName: infracost-report-${{ parameters.environment }}
+              publishLocation: pipeline

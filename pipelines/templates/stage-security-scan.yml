@@ -1,0 +1,162 @@
+parameters:
+  - name: environment
+    type: string
+  - name: agentPool
+    type: string
+  - name: toolsPath
+    type: string
+  - name: workingDirectory
+    type: string
+  - name: adoEnvironmentName
+    type: string
+  - name: runSecurityScan
+    type: boolean
+  - name: scanTfsec
+    type: boolean
+  - name: scanTrivy
+    type: boolean
+  - name: scanCheckov
+    type: boolean
+  - name: scanGitleaks
+    type: boolean
+  - name: softFailSecurity
+    type: boolean
+
+stages:
+  - stage: SecurityScan
+    displayName: Security scans
+    dependsOn:
+      - InitFmtValidate
+    condition: and(in(dependencies.InitFmtValidate.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'), ${{ eq(parameters.runSecurityScan, true) }})
+    jobs:
+      - job: security_scan
+        displayName: Scan ${{ parameters.environment }}
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 0
+
+          - task: PowerShell@2
+            displayName: Prepare security report directory
+            inputs:
+              targetType: inline
+              pwsh: true
+              script: |
+                $ErrorActionPreference = 'Stop'
+                $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'security-reports'
+                if (Test-Path -LiteralPath $reportDir) {
+                  Remove-Item -LiteralPath $reportDir -Recurse -Force
+                }
+                New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+
+          - ${{ if eq(parameters.scanTfsec, true) }}:
+              - task: PowerShell@2
+                displayName: tfsec
+                condition: succeededOrFailed()
+                continueOnError: ${{ eq(parameters.softFailSecurity, true) }}
+                inputs:
+                  targetType: inline
+                  pwsh: true
+                  script: |
+                    $ErrorActionPreference = 'Stop'
+                    $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                    $exe = Join-Path '${{ parameters.toolsPath }}' 'tfsec.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Scanner not found: $exe" }
+                    $targetDir = Join-Path $env:BUILD_SOURCESDIRECTORY '${{ parameters.workingDirectory }}'
+                    $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'security-reports'
+                    $outFile = Join-Path $reportDir 'tfsec-report.json'
+                    $softFail = '${{ parameters.softFailSecurity }}' -eq 'True'
+                    $tfsecArgs = @($targetDir, '--exclude-path', '.terraform', '--format', 'json', '--out', $outFile)
+                    if ($softFail) { $tfsecArgs += '--soft-fail' }
+                    & $exe @tfsecArgs
+                    $scanCode = $LASTEXITCODE
+                    if ($scanCode -ne 0) {
+                      if ($softFail) { Write-Warning "tfsec returned $scanCode; continuing because softFailSecurity is enabled."; exit 0 }
+                      exit $scanCode
+                    }
+
+          - ${{ if eq(parameters.scanTrivy, true) }}:
+              - task: PowerShell@2
+                displayName: Trivy config scan
+                condition: succeededOrFailed()
+                continueOnError: ${{ eq(parameters.softFailSecurity, true) }}
+                inputs:
+                  targetType: inline
+                  pwsh: true
+                  script: |
+                    $ErrorActionPreference = 'Stop'
+                    $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                    $exe = Join-Path '${{ parameters.toolsPath }}' 'trivy.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Scanner not found: $exe" }
+                    $targetDir = Join-Path $env:BUILD_SOURCESDIRECTORY '${{ parameters.workingDirectory }}'
+                    $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'security-reports'
+                    $outFile = Join-Path $reportDir 'trivy-report.json'
+                    $softFail = '${{ parameters.softFailSecurity }}' -eq 'True'
+                    $failCode = if ($softFail) { 0 } else { 1 }
+                    & $exe config $targetDir --skip-dirs .terraform --severity HIGH,CRITICAL --format json --output $outFile --exit-code 0
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    & $exe config $targetDir --skip-dirs .terraform --severity HIGH,CRITICAL --format table --exit-code $failCode
+                    $scanCode = $LASTEXITCODE
+                    if ($scanCode -ne 0) {
+                      if ($softFail) { Write-Warning "Trivy returned $scanCode; continuing because softFailSecurity is enabled."; exit 0 }
+                      exit $scanCode
+                    }
+
+          - ${{ if eq(parameters.scanCheckov, true) }}:
+              - task: PowerShell@2
+                displayName: Checkov
+                condition: succeededOrFailed()
+                continueOnError: ${{ eq(parameters.softFailSecurity, true) }}
+                inputs:
+                  targetType: inline
+                  pwsh: true
+                  script: |
+                    $ErrorActionPreference = 'Stop'
+                    $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                    $exe = Join-Path '${{ parameters.toolsPath }}' 'checkov.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Scanner not found: $exe" }
+                    $targetDir = Join-Path $env:BUILD_SOURCESDIRECTORY '${{ parameters.workingDirectory }}'
+                    $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'security-reports'
+                    $outFile = Join-Path $reportDir 'checkov-report.json'
+                    $softFail = '${{ parameters.softFailSecurity }}' -eq 'True'
+                    $env:CKV_SKIP_PATH = '.terraform'
+                    & $exe --directory $targetDir --framework terraform --skip-path .terraform --output json --output-file-path "console,$outFile"
+                    $scanCode = $LASTEXITCODE
+                    if ($scanCode -ne 0) {
+                      if ($softFail) { Write-Warning "Checkov returned $scanCode; continuing because softFailSecurity is enabled."; exit 0 }
+                      exit $scanCode
+                    }
+
+          - ${{ if eq(parameters.scanGitleaks, true) }}:
+              - task: PowerShell@2
+                displayName: Gitleaks
+                condition: succeededOrFailed()
+                continueOnError: ${{ eq(parameters.softFailSecurity, true) }}
+                inputs:
+                  targetType: inline
+                  pwsh: true
+                  script: |
+                    $ErrorActionPreference = 'Stop'
+                    $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                    $exe = Join-Path '${{ parameters.toolsPath }}' 'gitleaks.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Scanner not found: $exe" }
+                    $reportDir = Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'security-reports'
+                    $outFile = Join-Path $reportDir 'gitleaks-report.json'
+                    $softFail = '${{ parameters.softFailSecurity }}' -eq 'True'
+                    $failCode = if ($softFail) { 0 } else { 1 }
+                    & $exe detect --source "$env:BUILD_SOURCESDIRECTORY" --report-format json --report-path $outFile --exit-code $failCode --no-banner
+                    $scanCode = $LASTEXITCODE
+                    if ($scanCode -ne 0) {
+                      if ($softFail) { Write-Warning "Gitleaks returned $scanCode; continuing because softFailSecurity is enabled."; exit 0 }
+                      exit $scanCode
+                    }
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish security reports
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)\security-reports'
+              artifactName: security-reports-${{ parameters.environment }}
+              publishLocation: pipeline

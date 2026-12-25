@@ -1,0 +1,87 @@
+parameters:
+  - name: environment
+    type: string
+  - name: agentPool
+    type: string
+  - name: azureServiceConnection
+    type: string
+  - name: toolsPath
+    type: string
+  - name: workingDirectory
+    type: string
+  - name: adoEnvironmentName
+    type: string
+  - name: runInitFmtValidate
+    type: boolean
+
+stages:
+  - stage: InitFmtValidate
+    displayName: Init, format, and validate
+    condition: and(succeeded(), ${{ eq(parameters.runInitFmtValidate, true) }})
+    jobs:
+      - job: init_fmt_validate
+        displayName: Validate ${{ parameters.environment }}
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: AzureCLI@2
+            displayName: Terraform init, format, and validate
+            inputs:
+              azureSubscription: ${{ parameters.azureServiceConnection }}
+              scriptType: pscore
+              scriptLocation: inlineScript
+              workingDirectory: '$(Build.SourcesDirectory)'
+              addSpnToEnvironment: true
+              failOnStandardError: false
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                $env:PATH = '${{ parameters.toolsPath }};' + $env:PATH
+                $terraform = Join-Path '${{ parameters.toolsPath }}' 'terraform.exe'
+                if (-not (Test-Path -LiteralPath $terraform -PathType Leaf)) {
+                  throw "Terraform executable not found: $terraform"
+                }
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $subscriptionId = (& az account show --query id --output tsv)
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subscriptionId)) {
+                  throw 'Unable to read the Azure subscription from the service connection.'
+                }
+                $env:ARM_SUBSCRIPTION_ID = $subscriptionId.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($env:idToken)) {
+                  $env:ARM_USE_OIDC = 'true'
+                  $env:ARM_OIDC_TOKEN = $env:idToken
+                } elseif (-not [string]::IsNullOrWhiteSpace($env:servicePrincipalKey)) {
+                  $env:ARM_USE_OIDC = 'false'
+                  $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
+                } else {
+                  throw 'The service connection must provide a client secret or a workload identity token.'
+                }
+
+                function Invoke-Terraform {
+                  param([string[]]$Arguments)
+                  & $terraform @Arguments
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform failed with exit code $LASTEXITCODE."
+                  }
+                }
+
+                Push-Location $env:BUILD_SOURCESDIRECTORY
+                try {
+                  Invoke-Terraform @('version')
+                  Invoke-Terraform @('fmt', '-check', '-recursive', '-diff')
+                } finally {
+                  Pop-Location
+                }
+
+                $targetDir = Join-Path $env:BUILD_SOURCESDIRECTORY '${{ parameters.workingDirectory }}'
+                Push-Location $targetDir
+                try {
+                  Invoke-Terraform @('init', '-reconfigure', '-input=false')
+                  Invoke-Terraform @('validate', '-no-color')
+                } finally {
+                  Pop-Location
+                }

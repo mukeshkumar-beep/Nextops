@@ -1,0 +1,38 @@
+parameters:
+  - name: environment
+    type: string
+  - name: adoEnvironmentName
+    type: string
+  - name: approvers
+    type: string
+    default: ''
+  - name: timeoutInMinutes
+    type: number
+  - name: runManualApproval
+    type: boolean
+
+stages:
+  - stage: ManualApproval
+    displayName: Manual approval
+    dependsOn:
+      - Plan
+    condition: and(${{ eq(parameters.runManualApproval, true) }}, eq(variables['Build.SourceBranch'], 'refs/heads/main'), in(dependencies.Plan.result, 'Succeeded', 'SucceededWithIssues'))
+    jobs:
+      - job: approval
+        displayName: Review ${{ parameters.environment }} deployment
+        pool: server
+        timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+            inputs:
+              notifyUsers: '${{ parameters.approvers }}'
+              onTimeout: reject
+              instructions: |
+                Review these artifacts before approving:
+                - tfplan-${{ parameters.environment }}: saved plan and readable plan text
+                - security-reports-${{ parameters.environment }}: scanner findings
+                - infracost-report-${{ parameters.environment }}: cost estimate (or SKIPPED.txt)
+
+                Confirm the source branch is $(Build.SourceBranch) and build number is $(Build.BuildNumber).
+                Reject if the plan, security findings, cost estimate, or target environment are unexpected.

@@ -1,0 +1,158 @@
+name: $(Date:yyyyMMdd)$(Rev:.r)-${{ parameters.environment }}-$(Build.SourceBranchName)
+
+trigger:
+  branches:
+    include:
+      - main
+      - feature/*
+  paths:
+    include:
+      - azure-pipelines.yml
+      - pipelines/**
+      - modules/**
+      - envirnoment/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - azure-pipelines.yml
+      - pipelines/**
+      - modules/**
+      - envirnoment/**
+
+parameters:
+  - name: environment
+    type: string
+    default: dev
+    values:
+      - dev
+      - qa
+      - prod
+  - name: agentPool
+    type: string
+    default: Next-Door-Pool
+  - name: azureServiceConnection
+    type: string
+    default: Next-Door-Svc
+  - name: toolsPath
+    type: string
+    default: 'C:\Tools'
+  - name: approvers
+    type: string
+    default: ''
+  - name: approvalTimeoutMinutes
+    type: number
+    default: 1440
+  - name: runInitFmtValidate
+    type: boolean
+    default: true
+  - name: runSecurityScan
+    type: boolean
+    default: true
+  - name: runInfracost
+    type: boolean
+    default: true
+  - name: runPlan
+    type: boolean
+    default: true
+  - name: runManualApproval
+    type: boolean
+    default: true
+  - name: runApply
+    type: boolean
+    default: true
+  - name: scanTfsec
+    type: boolean
+    default: true
+  - name: scanTrivy
+    type: boolean
+    default: true
+  - name: scanCheckov
+    type: boolean
+    default: true
+  - name: scanGitleaks
+    type: boolean
+    default: true
+  - name: softFailSecurity
+    type: boolean
+    default: false
+  - name: infracostCurrency
+    type: string
+    default: USD
+  - name: softFailInfracost
+    type: boolean
+    default: true
+
+variables:
+  - name: TF_IN_AUTOMATION
+    value: 'true'
+  - group: terraform-secrets
+
+stages:
+  - template: pipelines/templates/stage-init-fmt-validate.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      agentPool: ${{ parameters.agentPool }}
+      azureServiceConnection: ${{ parameters.azureServiceConnection }}
+      toolsPath: ${{ parameters.toolsPath }}
+      workingDirectory: 'envirnoment\${{ parameters.environment }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      runInitFmtValidate: ${{ parameters.runInitFmtValidate }}
+
+  - template: pipelines/templates/stage-security-scan.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      agentPool: ${{ parameters.agentPool }}
+      toolsPath: ${{ parameters.toolsPath }}
+      workingDirectory: 'envirnoment\${{ parameters.environment }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      runSecurityScan: ${{ parameters.runSecurityScan }}
+      scanTfsec: ${{ parameters.scanTfsec }}
+      scanTrivy: ${{ parameters.scanTrivy }}
+      scanCheckov: ${{ parameters.scanCheckov }}
+      scanGitleaks: ${{ parameters.scanGitleaks }}
+      softFailSecurity: ${{ parameters.softFailSecurity }}
+
+  - template: pipelines/templates/stage-infracost.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      agentPool: ${{ parameters.agentPool }}
+      azureServiceConnection: ${{ parameters.azureServiceConnection }}
+      toolsPath: ${{ parameters.toolsPath }}
+      workingDirectory: 'envirnoment\${{ parameters.environment }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      runInfracost: ${{ parameters.runInfracost }}
+      infracostCurrency: ${{ parameters.infracostCurrency }}
+      softFailInfracost: ${{ parameters.softFailInfracost }}
+
+  - template: pipelines/templates/stage-plan.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      agentPool: ${{ parameters.agentPool }}
+      azureServiceConnection: ${{ parameters.azureServiceConnection }}
+      toolsPath: ${{ parameters.toolsPath }}
+      workingDirectory: 'envirnoment\${{ parameters.environment }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      runPlan: ${{ parameters.runPlan }}
+
+  - template: pipelines/templates/stage-manual-approval.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      adoEnvironmentName: '${{ parameters.environment }}'
+      approvers: '${{ parameters.approvers }}'
+      timeoutInMinutes: ${{ parameters.approvalTimeoutMinutes }}
+      runManualApproval: ${{ parameters.runManualApproval }}
+
+  - template: pipelines/templates/stage-apply.yml
+    parameters:
+      environment: ${{ parameters.environment }}
+      agentPool: ${{ parameters.agentPool }}
+      azureServiceConnection: ${{ parameters.azureServiceConnection }}
+      toolsPath: ${{ parameters.toolsPath }}
+      workingDirectory: 'envirnoment\${{ parameters.environment }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      runApply: ${{ parameters.runApply }}
+      runManualApproval: ${{ parameters.runManualApproval }}
